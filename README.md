@@ -58,6 +58,8 @@ kernel.metadata.sm75_pipeline_slots_requested  # what you asked for
 
 A runnable INT8/INT4 example is in
 [`python/tutorials/12-turing-integer-matmul.py`](python/tutorials/12-turing-integer-matmul.py).
+For explicit layouts and fused dequantization to FP16, see the
+[Gluon W4A4 tutorial](python/tutorials/gluon/15-turing-w4a4.py).
 
 ## Installation
 
