@@ -13,7 +13,7 @@ from triton.experimental.gluon.language import nvidia
 @gluon.jit
 def _turing_matmul(a_ptr, b_ptr, c_ptr, out_ptr, M: gl.constexpr, N: gl.constexpr, K: gl.constexpr,
                    WARPS_M: gl.constexpr, WARPS_N: gl.constexpr, K_WIDTH: gl.constexpr,
-                   USE_SHARED: gl.constexpr = False):
+                   USE_SHARED: gl.constexpr = False, PACKED_INT4: gl.constexpr = False):
     blocked: gl.constexpr = gl.BlockedLayout([1, 2], [4, 8], [WARPS_M, WARPS_N], [1, 0])
     mma: gl.constexpr = gl.NVMMADistributedLayout([2, 1], [WARPS_M, WARPS_N], [16, 8])
     lhs: gl.constexpr = gl.DotOperandLayout(0, mma, K_WIDTH)
@@ -35,18 +35,31 @@ def _turing_matmul(a_ptr, b_ptr, c_ptr, out_ptr, M: gl.constexpr, N: gl.constexp
         a = gl.convert_layout(a_block, lhs)
         b = gl.convert_layout(b_block, rhs)
     c = gl.convert_layout(gl.load(c_ptr + out_offsets), mma)
-    result = nvidia.turing.mma_v2(a, b, c)
+    if PACKED_INT4:
+        result = nvidia.turing.mma_v2_packed_int4(a, b, c)
+    else:
+        result = nvidia.turing.mma_v2(a, b, c)
     gl.store(out_ptr + out_offsets, gl.convert_layout(result, blocked))
 
 
-def _compile_turing_matmul(arch=75, input_type="*fp16", accumulator_type="*fp32", k_width=2, k=16, rhs_type=None):
+def _compile_turing_matmul(arch=75, input_type="*fp16", accumulator_type="*fp32", k_width=2, k=16, rhs_type=None,
+                           use_shared=False, packed_int4=False):
     signature = {
         "a_ptr": input_type,
         "b_ptr": rhs_type or input_type,
         "c_ptr": accumulator_type,
         "out_ptr": accumulator_type,
     }
-    constants = {"M": 16, "N": 8, "K": k, "WARPS_M": 1, "WARPS_N": 1, "K_WIDTH": k_width, "USE_SHARED": False}
+    constants = {
+        "M": 16,
+        "N": 8,
+        "K": k,
+        "WARPS_M": 1,
+        "WARPS_N": 1,
+        "K_WIDTH": k_width,
+        "USE_SHARED": use_shared,
+        "PACKED_INT4": packed_int4,
+    }
     source = GluonASTSource(_turing_matmul, signature, constants)
     return triton.compile(source, target=GPUTarget("cuda", arch, 32), options={"num_warps": 1})
 
@@ -62,6 +75,38 @@ def test_turing_mma_emits_signed_int8_tensor_core_instructions(k, instruction_co
     ptx = _compile_turing_matmul(input_type="*i8", accumulator_type="*i32", k_width=4, k=k).asm["ptx"]
     assert ".target sm_75" in ptx
     assert ptx.count("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32") == instruction_count
+
+
+@pytest.mark.parametrize("use_shared", [False, True])
+def test_turing_mma_emits_signed_int4_tensor_core_instructions(use_shared):
+    kernel = _compile_turing_matmul(input_type="*i32", accumulator_type="*i32", k_width=1, k=8, use_shared=use_shared,
+                                    packed_int4=True)
+    ptx = kernel.asm["ptx"]
+    ttgir = kernel.asm["ttgir"]
+    assert ".target sm_75" in ptx
+    assert ptx.count("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32") == 4
+    assert ttgir.count("tt.reinterpret_as_int4") == 2
+    assert all("xi4," not in line for line in ttgir.splitlines() if "!ttg.memdesc<" in line)
+    if use_shared:
+        assert "ttg.local_alloc" in ttgir
+        assert "ttg.local_load" in ttgir
+
+
+@pytest.mark.parametrize(
+    "overrides,diagnostic",
+    [
+        ({"arch": 80}, "requires the CUDA SM75 target"),
+        ({"input_type": "*i8"}, "requires packed INT32 inputs"),
+        ({"accumulator_type": "*fp32"}, "requires an INT32 accumulator"),
+        ({"k_width": 2}, "requires k_width=1"),
+        ({"k": 4}, "K >= 64"),
+    ],
+)
+def test_turing_mma_rejects_invalid_packed_int4_operands(overrides, diagnostic):
+    options = dict(input_type="*i32", accumulator_type="*i32", k_width=1, k=8, packed_int4=True)
+    options.update(overrides)
+    with pytest.raises(CompilationError, match=diagnostic):
+        _compile_turing_matmul(**options)
 
 
 @pytest.mark.parametrize(
@@ -157,4 +202,49 @@ def test_turing_mma_saturates_each_int8_instruction(sm75_device):
     # The first K16 instruction saturates and the second moves back into range.
     expected = torch.full_like(c, limits.max - 16 * 127)
     expected[m // 2:] = limits.min + 16 * 127
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def _pack_int4(values, axis):
+    nibbles = (values.movedim(axis, -1).to(torch.int64) & 0xF).unflatten(-1, (-1, 8))
+    shifts = 4 * torch.arange(8, device=values.device, dtype=torch.int64)
+    words = (nibbles << shifts).sum(dim=-1).to(torch.int32)
+    return words.movedim(-1, axis).contiguous()
+
+
+@pytest.mark.parametrize("m,n,k,warps_m,warps_n,use_shared", [(16, 8, 64, 1, 1, False), (64, 32, 128, 2, 2, True)])
+def test_turing_mma_packed_int4_preserves_int32_accumulator(m, n, k, warps_m, warps_n, use_shared, sm75_device):
+    generator = torch.Generator().manual_seed(42)
+    a = torch.randint(-8, 8, (m, k), dtype=torch.int8, generator=generator)
+    b = torch.randint(-8, 8, (k, n), dtype=torch.int8, generator=generator)
+    c = torch.randint(-5000, 5001, (m, n), dtype=torch.int32, generator=generator)
+    expected = (a.to(torch.int64) @ b.to(torch.int64) + c).to(torch.int32)
+    a_packed = _pack_int4(a, axis=1).to(sm75_device)
+    b_packed = _pack_int4(b, axis=0).to(sm75_device)
+    out = torch.empty_like(c, device=sm75_device)
+
+    _turing_matmul[(1, )](a_packed, b_packed, c.to(sm75_device), out, m, n, k // 8, warps_m, warps_n, 1,
+                          USE_SHARED=use_shared, PACKED_INT4=True, num_warps=warps_m * warps_n)
+
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_turing_mma_saturates_each_int4_instruction(sm75_device):
+    m, n, k = 16, 8, 64
+    limits = torch.iinfo(torch.int32)
+    a = torch.full((m, k), 7, dtype=torch.int8)
+    a[m // 2:] = -8
+    b = torch.full((k, n), 7, dtype=torch.int8)
+    b[k // 2:] = -7
+    c = torch.full((m, n), limits.max - 1, dtype=torch.int32, device=sm75_device)
+    c[m // 2:] = limits.min + 1
+    a_packed = _pack_int4(a, axis=1).to(sm75_device)
+    b_packed = _pack_int4(b, axis=0).to(sm75_device)
+    out = torch.empty_like(c)
+
+    _turing_matmul[(1, )](a_packed, b_packed, c, out, m, n, k // 8, 1, 1, 1, PACKED_INT4=True, num_warps=1)
+
+    # The first K32 MMA saturates, then the second adds the opposite products.
+    expected = torch.full_like(c, limits.max - 32 * 7 * 7)
+    expected[m // 2:] = limits.min + 32 * 8 * 7
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
