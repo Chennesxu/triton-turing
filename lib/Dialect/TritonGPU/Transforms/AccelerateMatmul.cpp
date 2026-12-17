@@ -96,30 +96,24 @@ static int getMMAVersionSafe(int computeCapability, DotOp op,
   return 0;
 }
 
-// sm75: the warp grid for a function's chained dots when upstream would pick
-// [1, numWarps] (see warpsPerTileV2). That keeps nothing in registers --
-// the chained operand crosses warps through shared memory either way -- and
-// makes every warp load the whole A operand of every dot. Pick instead the
-// grid that minimises what each warp loads: a warp owning an (M/wm) x (N/wn)
+// Pick the SM75 M/N grid that minimises what each warp loads across the
+// dots that must share a layout. A warp owning an (M/wm) x (N/wn)
 // tile of an MxNxK dot needs (M/wm) x K of A and K x (N/wn) of B, and a tile
-// smaller than one instruction (16x8) is replicated, not shrunk. The sum runs
-// over every chained dot of the function, so all loops agree and an
-// accumulator carried from one loop into the next needs no conversion. Ties go
+// smaller than one instruction (16x8) is replicated, not shrunk. Ties go
 // to more warps along M, which keeps row reductions within fewer warps.
 //
 // In the FA2 backward at d128 (64x128 accumulators) this turns 112 LDSM per
 // iteration into 80 for dK/dV (2x4 instead of 1x8, 8 warps) and 84 into 60
 // for dQ (2x2 instead of 1x4); both run ~14% faster, bit-identical.
 static SmallVector<unsigned>
-chainedDotWarpsPerTileSm75(ArrayRef<std::array<int64_t, 3>> mnk,
-                           int numWarps) {
+warpsPerMatrixSm75(ArrayRef<std::array<int64_t, 3>> mnk, int numWarps) {
   SmallVector<unsigned> best;
   int64_t bestCost = std::numeric_limits<int64_t>::max();
   for (int64_t wm = numWarps; wm >= 1; wm /= 2) {
     int64_t wn = numWarps / wm, cost = 0;
     for (auto [m, n, k] : mnk)
-      cost += std::max<int64_t>(m / wm, 16) * k +
-              k * std::max<int64_t>(n / wn, 8);
+      cost +=
+          std::max<int64_t>(m / wm, 16) * k + k * std::max<int64_t>(n / wn, 8);
     if (cost < bestCost) {
       bestCost = cost;
       best = {(unsigned)wm, (unsigned)wn};
@@ -128,13 +122,52 @@ chainedDotWarpsPerTileSm75(ArrayRef<std::array<int64_t, 3>> mnk,
   return best;
 }
 
+static SmallVector<unsigned>
+batchedDotWarpsSm75(DotOp dot, ArrayRef<int64_t> shape, int numWarps) {
+  SmallVector<unsigned> batchOnly = {(unsigned)numWarps, 1, 1};
+  int64_t batch = shape[0], m = shape[1], n = shape[2];
+  if (batch >= numWarps || batch <= 0 || numWarps % batch != 0)
+    return batchOnly;
+
+  auto a = dot.getA().getType();
+  Type elem = a.getElementType();
+  if (elem != dot.getB().getType().getElementType() ||
+      !(elem.isF16() || elem.isInteger(8)) ||
+      dot.getType().getElementType().getIntOrFloatBitWidth() != 32)
+    return batchOnly;
+
+  // The batch-only grid replicates a whole matrix on each surplus warp.
+  // Only split when every warp can own a distinct 16x8 MMA tile.
+  int warpsPerBatch = numWarps / batch;
+  if ((m / 16) * (n / 8) < warpsPerBatch)
+    return batchOnly;
+
+  // Empirical guard for fewer than eight warps. Keep the batch-only grid
+  // when the unsplit accumulator and one A/B tile fit in 255 registers per
+  // lane. This avoids a slowdown on FP16 64x64x32 with four warps. The
+  // estimate omits addresses and prefetched values, so it can miss spills
+  // such as INT8 64x64x64 with four warps and three stages.
+  int64_t k = a.getShape().back();
+  int64_t accRegs = m * n / 32;
+  int64_t operandRegs = (m + n) * k * elem.getIntOrFloatBitWidth() / (32 * 32);
+  if (numWarps < 8 && accRegs + operandRegs <= 255)
+    return batchOnly;
+
+  std::array<int64_t, 3> mnk = {m, n, k};
+  auto grid = warpsPerMatrixSm75(mnk, warpsPerBatch);
+  return {(unsigned)batch, grid[0], grid[1]};
+}
+
 SmallVector<unsigned> warpsPerTileV2(DotOpInterface dotOp,
                                      const ArrayRef<int64_t> shape,
                                      int numWarps, int computeCapability) {
   auto rank = shape.size();
-  // Early exit for batched matmul
-  if (rank == 3)
+  if (rank == 3) {
+    if (computeCapability == 75)
+      if (auto dot = dyn_cast<DotOp>(dotOp.getOperation()))
+        return batchedDotWarpsSm75(dot, shape, numWarps);
     return {(unsigned)numWarps, 1, 1};
+  }
 
   auto filter = [&dotOp](Operation *op) {
     return op->getParentRegion() == dotOp->getParentRegion() &&
@@ -180,7 +213,7 @@ SmallVector<unsigned> warpsPerTileV2(DotOpInterface dotOp,
         anyWiderThanTall |= d[0] < d[1];
       });
       if (anyWiderThanTall)
-        return chainedDotWarpsPerTileSm75(mnk, numWarps);
+        return warpsPerMatrixSm75(mnk, numWarps);
       return {(unsigned)numWarps, 1};
     }
     if (shape[0] >= shape[1]) {

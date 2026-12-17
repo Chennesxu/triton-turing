@@ -881,13 +881,9 @@ LogicalResult convertMMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
     bool isFp64MMA = dTy.getElementType().isF64();
     BaseOffset base{numRegisters.m * m, numRegisters.n * n, numRegisters.k * k};
     if (isTuring) {
-      // batchOffset is the stride between the accumulator registers of
-      // consecutive batch elements. It used to be dropped here, guarded by an
-      // assert(b == 0) that compiles away in release builds -- so a batched
-      // dot whose warps each cover more than one batch element (rank-3 dot
-      // with B > num_warps, since warpsPerTileV2 spreads warps along the batch
-      // axis) accumulated every element into batch 0's registers and returned
-      // wrong results with no diagnostic.
+      // When the batch dimension exceeds warpsPerCTA[0], each warp handles
+      // multiple batch elements. Use batchOffset to keep their accumulators
+      // distinct even when the warp grid also splits M or N.
       if (isIntMMA)
         callMmaTuringInt8(builder, b, base, mma, numMmaRets, colsPerThread,
                           numCPackedElem, batchOffset, ha, hb, fc);
