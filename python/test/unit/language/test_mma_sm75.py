@@ -55,13 +55,13 @@ def batched_dot_kernel(a_ptr, b_ptr, c_ptr,  #
 
 
 @pytest.mark.parametrize("B", [2, 4, 8])
-@pytest.mark.parametrize("num_warps", [1, 2, 4])
+@pytest.mark.parametrize("num_warps", [1, 2, 4, 8])
 @pytest.mark.parametrize("dtype", ["float16", "int8"])
 def test_batched_dot_more_batches_than_warps(B, num_warps, dtype, device):
     """Every batch element must land in its own accumulator registers.
 
-    warpsPerTileV2() spreads warps along the batch axis for a rank-3 dot, so a
-    warp covers more than one batch element exactly when B > num_warps. The
+    A warp covers more than one batch element when B > num_warps. Surplus
+    warps can instead split the M/N tile when B < num_warps. The
     Turing MMA helpers used to drop the batch stride when indexing the
     accumulator, sending every element into batch 0's registers; the only
     guard was an assert() that release builds compile away. With num_warps >= B
@@ -95,6 +95,37 @@ def test_batched_dot_more_batches_than_warps(B, num_warps, dtype, device):
         num_warps=num_warps,
     )
     torch.testing.assert_close(c.to(ref.dtype), ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int8])
+def test_batched_dot_split_warps_in_loop(dtype, device):
+    """Surplus warps must accumulate the right M/N slice across K tiles."""
+    if not is_cuda() or torch.cuda.get_device_capability() != (7, 5):
+        pytest.skip("requires SM75")
+
+    @triton.jit
+    def kernel(A, B, C, K, IS_INT8: tl.constexpr):
+        batch = tl.arange(0, 2)[:, None, None]
+        m = tl.arange(0, 32)[None, :, None]
+        n = tl.arange(0, 32)[None, None, :]
+        acc_dtype = tl.int32 if IS_INT8 else tl.float32
+        acc = tl.zeros((2, 32, 32), dtype=acc_dtype)
+        for start in range(0, K, 64):
+            k = start + tl.arange(0, 64)
+            a = tl.load(A + (batch * 32 + m) * K + k[None, None, :])
+            b = tl.load(B + (batch * K + k[None, :, None]) * 32 + n)
+            acc = tl.dot(a, b, acc, out_dtype=acc_dtype)
+        tl.store(C + (batch * 32 + m) * 32 + n, acc)
+
+    torch.manual_seed(0)
+    k = 5 * 64
+    a = torch.randint(-4, 5, (2, 32, k), device=device).to(dtype)
+    b = torch.randint(-4, 5, (2, k, 32), device=device).to(dtype)
+    c = torch.empty((2, 32, 32), device=device, dtype=torch.int32 if dtype == torch.int8 else torch.float32)
+    compiled = kernel[(1,)](a, b, c, k, dtype == torch.int8, num_warps=8, num_stages=3)
+    torch.testing.assert_close(c.float(), torch.bmm(a.float(), b.float()), atol=0, rtol=0)
+    assert any("nvidia_mma" in line and "warpsPerCTA = [2, 2, 2]" in line
+               for line in compiled.asm["ttgir"].splitlines())
 
 
 @triton.jit
