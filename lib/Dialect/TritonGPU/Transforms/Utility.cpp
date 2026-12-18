@@ -1140,6 +1140,21 @@ swizzleDotOperandLike(RankedTensorType type, ttg::CGAEncodingAttr cgaLayout) {
       type.getElementTypeBitWidth(), false);
 }
 
+// Swizzling only XORs the two fastest dimensions of a buffer, so a buffer that
+// feeds an MMA dot needs its batch dimension slowest. getOrderForMemory() ranks
+// the batch ahead of the rows when a thread holds elements of several matrices;
+// the rows then share a phase, and an ldmatrix on SM75 takes up to 32 shared
+// memory cycles instead of 4.
+static SmallVector<unsigned>
+moveBatchSlowestSm75(SmallVector<unsigned> order,
+                     ttg::DotOperandEncodingAttr dot) {
+  auto mma = dyn_cast<ttg::NvidiaMmaEncodingAttr>(dot.getParent());
+  if (order.size() == 3 && mma && mma.isTuring())
+    std::stable_partition(order.begin(), order.end(),
+                          [](unsigned dim) { return dim != 0; });
+  return order;
+}
+
 // If all the transitive uses of the given value have are used by a convert to
 // the same dot operand encoding, return the shared encoding that needs to be
 // used to be compatible with users' layouts. If there are incompatible shared
@@ -1177,7 +1192,7 @@ getSharedEncIfAllUsersAreDotEnc(Value val, bool &incompatible) {
 
       if (auto dot =
               dyn_cast<ttg::DotOperandEncodingAttr>(dstTy.getEncoding())) {
-        auto order = getOrderForMemory(srcTy);
+        auto order = moveBatchSlowestSm75(getOrderForMemory(srcTy), dot);
         unsigned bitWidth = srcTy.getElementTypeBitWidth();
         tempAttr = ttg::SwizzledSharedEncodingAttr::get(
             val.getContext(), dot, srcTy.getShape(), order, CGALayout, bitWidth,
@@ -1654,7 +1669,7 @@ getReduceDataDuplicationBufferType(ttg::ConvertLayoutOp cvtOp) {
     return std::nullopt;
   if (!cvtNeedsSharedMemory(srcType, dstType))
     return std::nullopt;
-  auto order = ttg::getOrderForMemory(srcType);
+  auto order = moveBatchSlowestSm75(ttg::getOrderForMemory(srcType), dstDotOp);
   auto sharedMemorySpace =
       ttg::SharedMemorySpaceAttr::get(srcType.getContext());
   return ttg::MemDescType::get(
