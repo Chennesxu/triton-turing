@@ -14,6 +14,7 @@
 # because the batched defect was hidden for a while behind "one element out of
 # 8192 is slightly over atol".
 
+import re
 import warnings
 
 import pytest
@@ -126,6 +127,39 @@ def test_batched_dot_split_warps_in_loop(dtype, device):
     torch.testing.assert_close(c.float(), torch.bmm(a.float(), b.float()), atol=0, rtol=0)
     assert any("nvidia_mma" in line and "warpsPerCTA = [2, 2, 2]" in line
                for line in compiled.asm["ttgir"].splitlines())
+
+
+@pytest.mark.parametrize("num_stages", [1, 3])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int8])
+def test_batched_dot_swizzle_order(dtype, num_stages, device):
+    """Operands whose batch is contiguous in memory still need the batch slowest in shared memory."""
+    if not is_cuda() or torch.cuda.get_device_capability() != (7, 5):
+        pytest.skip("requires SM75")
+
+    @triton.jit
+    def kernel(A, B, C, K, IS_INT8: tl.constexpr):
+        batch = tl.arange(0, 2)[:, None, None]
+        m = tl.arange(0, 64)[None, :, None]
+        n = tl.arange(0, 32)[None, None, :]
+        acc_dtype = tl.int32 if IS_INT8 else tl.float32
+        acc = tl.zeros((2, 64, 32), dtype=acc_dtype)
+        for start in range(0, K, 32):
+            k = start + tl.arange(0, 32)
+            a = tl.load(A + (m * K + k[None, None, :]) * 2 + batch)
+            b = tl.load(B + (k[None, :, None] * 32 + n) * 2 + batch)
+            acc = tl.dot(a, b, acc, out_dtype=acc_dtype)
+        tl.store(C + (batch * 64 + m) * 32 + n, acc)
+
+    torch.manual_seed(0)
+    k = 5 * 32
+    a = torch.randint(-4, 5, (2, 64, k), device=device).to(dtype)
+    b = torch.randint(-4, 5, (2, k, 32), device=device).to(dtype)
+    c = torch.empty((2, 64, 32), device=device, dtype=torch.int32 if dtype == torch.int8 else torch.float32)
+    compiled = kernel[(1,)](a.permute(1, 2, 0).contiguous(), b.permute(1, 2, 0).contiguous(), c, k,
+                            dtype == torch.int8, num_warps=8, num_stages=num_stages)
+    torch.testing.assert_close(c.float(), torch.bmm(a.float(), b.float()), atol=0, rtol=0)
+    orders = re.findall(r"#ttg\.swizzled_shared<.*?order = \[(\d), (\d), (\d)\]", compiled.asm["ttgir"])
+    assert orders and all(order[2] == "0" for order in orders)
 
 
 @triton.jit
